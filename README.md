@@ -50,3 +50,7 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1   # build dist\Gest
 How it works:
 - `webcam → recognizer.py (MediaPipe) → engine.py (hold, cooldown, swipe, slider) → vlc_client.py → VLC Web interface on 127.0.0.1:8080`
 - It is a separate app rather than a VLC extension because VLC extensions cannot use a camera.
+
+## License
+
+[MIT](LICENSE). The bundled hand model (`src/gesture_remote/models/gesture_recognizer.task`) is from [Google MediaPipe](https://github.com/google-ai-edge/mediapipe) and is licensed under Apache 2.0.
