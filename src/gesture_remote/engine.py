@@ -6,6 +6,9 @@ camera client later.
 
 Defences against accidental triggers:
   * a pose must be held for ``hold_s`` with ``agreement`` of frames agreeing;
+  * it then enters a visible, cancellable countdown of ``confirm_s`` (see
+    ``GestureEngine.feedback``); dropping or changing the pose for ``cancel_s``
+    cancels it, so a passing hand never fires anything;
   * a fired pose is "latched": it must be released before it fires again
     (so a resting open palm cannot toggle play/pause over and over);
   * a global ``cooldown_s`` between different commands;
@@ -25,9 +28,23 @@ PINCH = "pinch"
 MOTION_ONLY = {POINT, PINCH}  # poses that only act through movement
 
 
+@dataclass(frozen=True)
+class Feedback:
+    """What the engine is doing right now, for an on-screen overlay."""
+    kind: str                   # "idle" | "pending" | "swipe_armed" | "slider_armed"
+    label: str | None = None    # pose label, e.g. "open_palm", "pointing_up", "pinch"
+    action: str | None = None   # action that will fire, for "pending"
+    progress: float = 0.0       # 0..1 countdown progress for "pending", else 0
+
+
+IDLE = Feedback("idle")
+
+
 @dataclass
 class EngineConfig:
-    hold_s: float = 0.5          # how long a pose must be held before it fires
+    hold_s: float = 0.3          # how long a pose must be held to be recognised
+    confirm_s: float = 0.7       # visible countdown after recognition; 0 = fire at once
+    cancel_s: float = 0.15       # a different pose / no hand this long cancels the countdown
     agreement: float = 0.75      # share of frames in the hold window that must agree
     cooldown_s: float = 1.0      # minimum gap between two different commands
     repeat_s: float = 0.8        # repeat interval for repeatable poses (seek)
@@ -51,6 +68,14 @@ class GestureEngine:
         self._last_fire_t = float("-inf")
         self._latched: str | None = None
         self._latched_seen_t = float("-inf")
+        self._last_t = float("-inf")
+        # countdown state: (label, action, start t) and when the pose was last missing
+        self._pending: tuple[str, str, float] | None = None
+        self._pending_off_t: float | None = None
+        # frames seen during the countdown, and how many showed the pending pose
+        self._pending_seen = 0
+        self._pending_match = 0
+        self.just_cancelled: str | None = None  # action cancelled in the last update()
         # swipe state
         self._point_start_t: float | None = None
         self._point_last_t = float("-inf")
@@ -70,11 +95,17 @@ class GestureEngine:
         """Feed one frame. ``t`` in seconds, ``x``/``y`` = hand position
         (0..1, origin top-left of the mirrored frame).
 
-        Returns an action name (a value from ``mapping``) or None.
+        Returns an action name (a value from ``mapping``) or None. Afterwards
+        ``feedback`` and ``just_cancelled`` describe the new state.
         """
         label = label or NONE
+        self._last_t = t
+        self.just_cancelled = None
         moved = self._update_swipe(t, label, x) or self._update_slider(t, label, y)
         if moved:
+            # A deliberate movement won; a countdown still running is stale.
+            if self._pending is not None:
+                self._cancel_pending()
             return moved
         return self._update_static(t, label)
 
@@ -84,6 +115,20 @@ class GestureEngine:
         stable, _ = self._majority()
         return stable
 
+    @property
+    def feedback(self) -> Feedback:
+        """Current state for the overlay. Priority: pending > slider > swipe > idle."""
+        if self._pending is not None:
+            label, action, start = self._pending
+            cs = self.cfg.confirm_s
+            progress = min(max((self._last_t - start) / cs, 0.0), 1.0) if cs > 0 else 1.0
+            return Feedback("pending", label, action, progress)
+        if self.slider_armed:
+            return Feedback("slider_armed", PINCH)
+        if self._anchor is not None and not self._swipe_done:
+            return Feedback("swipe_armed", POINT)
+        return IDLE
+
     # ---------------------------------------------------------------- internal
     def _fire(self, t: float, label: str, action: str) -> str:
         self._last_fire_t = t
@@ -92,7 +137,9 @@ class GestureEngine:
         return action
 
     def _majority(self) -> tuple[str | None, float]:
-        if len(self._window) < 3:
+        # Duration is enforced by the time-span check in _update_static, so two
+        # frames are enough here; a frame-count minimum would lock out slow cameras.
+        if len(self._window) < 2:
             return None, 0.0
         counts = Counter(lbl for _, lbl in self._window)
         label, n = counts.most_common(1)[0]
@@ -101,7 +148,9 @@ class GestureEngine:
     def _update_static(self, t: float, label: str) -> str | None:
         cfg = self.cfg
         self._window.append((t, label))
-        while self._window and self._window[0][0] < t - cfg.hold_s:
+        # Keep one frame at or beyond the hold boundary, so the window spans the
+        # whole hold time even when frames are far apart (slow camera / CPU).
+        while len(self._window) >= 2 and self._window[1][0] <= t - cfg.hold_s:
             self._window.popleft()
 
         if self._latched is not None:
@@ -109,6 +158,9 @@ class GestureEngine:
                 self._latched_seen_t = t
             elif t - self._latched_seen_t >= cfg.release_s:
                 self._latched = None
+
+        if self._pending is not None:
+            return self._update_pending(t, label)
 
         # Need a (nearly) full hold window of history.
         if t - self._window[0][0] < cfg.hold_s * 0.8:
@@ -122,12 +174,50 @@ class GestureEngine:
         since = t - self._last_fire_t
 
         if stable == self._latched:
+            # Repeats of a pose that already passed its countdown fire directly.
             if stable in self.repeatable and since >= cfg.repeat_s:
                 return self._fire(t, stable, action)
             return None
         if since >= cfg.cooldown_s:
+            # Cooldown is checked here, so a countdown only starts if it can fire.
+            if cfg.confirm_s > 0:
+                self._pending, self._pending_off_t = (stable, action, t), None
+                self._pending_seen = self._pending_match = 1
+                return None
             return self._fire(t, stable, action)
         return None
+
+    def _update_pending(self, t: float, label: str) -> str | None:
+        cfg = self.cfg
+        p_label, p_action, start = self._pending
+        self._pending_seen += 1
+        self._pending_match += label == p_label
+        # The pose must stay the clear majority during the countdown: a flickery
+        # detection (e.g. a casually moving hand seen 1 frame in 3) cancels it.
+        share = self._pending_match / self._pending_seen
+        if self._pending_seen >= 4 and share < cfg.agreement:
+            self._cancel_pending()
+            self._window.append((t, label))
+            return None
+        if label == p_label:
+            self._pending_off_t = None
+            if t - start >= cfg.confirm_s:
+                self._pending = None
+                return self._fire(t, p_label, p_action)
+            return None
+        # Only a sustained change cancels: one or two flickery frames are tolerated.
+        if self._pending_off_t is None:
+            self._pending_off_t = t
+        if t - self._pending_off_t >= cfg.cancel_s:
+            self._cancel_pending()
+            self._window.append((t, label))  # the new pose's hold starts now
+        return None
+
+    def _cancel_pending(self) -> None:
+        self.just_cancelled = self._pending[1]
+        self._pending = self._pending_off_t = None
+        # Forget the old frames so the next countdown needs a fresh, full hold.
+        self._window.clear()
 
     def _update_swipe(self, t: float, label: str, x: float | None) -> str | None:
         cfg = self.cfg

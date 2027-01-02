@@ -12,7 +12,9 @@ Made for watching while eating.
 
 To remove it, run `Uninstall.cmd` in `%LOCALAPPDATA%\Programs\GestureRemote`.
 
-## Gestures (one hand, hold about ½ second)
+## Gestures (one hand)
+
+Hold a gesture and a small card appears in the corner of the screen with a filling ring. When the ring is full (about 1 second) the command runs. **Move your hand away before then to cancel**, so a casual hand movement does nothing.
 
 | Gesture | Action |
 |---|---|
@@ -44,7 +46,10 @@ gesture-remote --auto          # tray / watch mode
 powershell -ExecutionPolicy Bypass -File packaging\build.ps1   # build dist\GestureRemote-windows.zip
 ```
 
-- **Settings file:** `%APPDATA%\GestureRemote\config.json` holds the gesture-to-action mapping, timings and camera.
+- **Settings file:** `%APPDATA%\GestureRemote\config.json` holds:
+  - the gesture-to-action mapping and the camera;
+  - timings: `engine.confirm_s` is the countdown length (0 turns it off) and `engine.hold_s` is the recognition time;
+  - the on-screen card: `overlay` (on/off), `overlay_position` and `overlay_scale`.
 - **Log file:** `gesture_remote.log`, in the same folder.
 
 How it works:

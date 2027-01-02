@@ -28,6 +28,10 @@ DEFAULT_MAPPING = {
 }
 DEFAULT_REPEATABLE = ["point_right", "point_left"]
 MAPPING_VERSION = 3  # bump when DEFAULT_MAPPING changes so saved configs pick it up
+# v2: a confirmation countdown was added after recognition, so the recognition
+# hold shrank 0.5 s -> 0.3 s. Saved configs still on the old default are moved.
+ENGINE_VERSION = 2
+OLD_HOLD_S = 0.5
 
 
 def config_dir() -> Path:
@@ -58,6 +62,11 @@ class Settings:
     repeatable: list = field(default_factory=lambda: list(DEFAULT_REPEATABLE))
     engine: dict = field(default_factory=lambda: asdict(EngineConfig()))
     mapping_version: int = MAPPING_VERSION
+    engine_version: int = ENGINE_VERSION
+    # Countdown card drawn over VLC before a command runs (see overlay.py).
+    overlay: bool = True
+    overlay_position: str = "top-right"  # top-right, top-left, bottom-right, bottom-left, top-center
+    overlay_scale: float = 1.0
 
     def engine_config(self) -> EngineConfig:
         known = EngineConfig.__dataclass_fields__
@@ -79,6 +88,7 @@ def load_settings(path: Path | None = None) -> Settings:
     data = json.loads(path.read_text(encoding="utf-8"))
     known = Settings.__dataclass_fields__
     data.setdefault("mapping_version", 1)
+    data.setdefault("engine_version", 1)
     s = Settings(**{k: v for k, v in data.items() if k in known})
     changed = False
     if s.mapping_version < 2:
@@ -95,8 +105,15 @@ def load_settings(path: Path | None = None) -> Settings:
         s.mapping_version = MAPPING_VERSION
         changed = True
     # Pick up engine knobs added in newer versions.
-    merged = asdict(EngineConfig())
+    defaults = asdict(EngineConfig())
+    merged = dict(defaults)
     merged.update(s.engine)
+    if s.engine_version < ENGINE_VERSION:
+        # Only replace the old default; a hold time the user chose is kept.
+        if merged.get("hold_s") == OLD_HOLD_S:
+            merged["hold_s"] = defaults["hold_s"]
+        s.engine_version = ENGINE_VERSION
+        changed = True
     if merged != s.engine:
         s.engine, changed = merged, True
     if changed:

@@ -189,8 +189,70 @@ def _draw(frame, det_label, held, last_action, worker: VlcWorker, paused: bool, 
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
 
 
+POSE_ICONS = {
+    "open_palm": "✋", "point_right": "👉", "point_left": "👈", "victory": "✌",
+    "three": "3", "rock": "🤘", "pinch": "🤏", "pointing_up": "☝",
+    "swipe_left": "☝", "swipe_right": "☝", "pinch_up": "🤏", "pinch_down": "🤏",
+}
+
+
+def _icon_for_action(engine: GestureEngine, action: str) -> str:
+    """Icon of the gesture mapped to ``action`` (the overlay adds its own ✓)."""
+    for pose, act in engine.mapping.items():
+        if act == action and pose in POSE_ICONS:
+            return POSE_ICONS[pose]
+    return "✋"
+
+
+def update_overlay(overlay, engine: GestureEngine, action: str | None) -> None:
+    """Show the engine's state on the overlay card drawn over VLC:
+    a filling ring while a command is pending, a flash when it runs or is
+    cancelled, a hint while a swipe/slider is armed, nothing otherwise."""
+    if overlay is None:
+        return
+    fb = engine.feedback
+    if action:
+        overlay.done(_icon_for_action(engine, action), ACTION_LABELS.get(action, action))
+    elif engine.just_cancelled:
+        overlay.cancelled(f"Cancelled: {ACTION_LABELS.get(engine.just_cancelled, engine.just_cancelled)}")
+    elif fb.kind == "pending":
+        overlay.pending(POSE_ICONS.get(fb.label, "✋"), ACTION_LABELS.get(fb.action, fb.action or ""),
+                        fb.progress)
+    elif fb.kind == "slider_armed":
+        overlay.armed(POSE_ICONS["pinch"], "Volume: move up / down")
+    elif fb.kind == "swipe_armed":
+        overlay.armed(POSE_ICONS["pointing_up"], "Move left / right: previous / next video")
+    else:
+        overlay.hide()
+
+
+def _held_text(engine: GestureEngine) -> str | None:
+    fb = engine.feedback
+    if fb.kind == "pending":
+        return f"{fb.label} -> {ACTION_LABELS.get(fb.action, fb.action)} {int(fb.progress * 100)}%"
+    if fb.kind == "slider_armed":
+        return "volume slider (move up/down)"
+    if fb.kind == "swipe_armed":
+        return "swipe armed (move left/right)"
+    return engine.armed_label
+
+
+def make_overlay(settings: Settings):
+    """The countdown card, or None when turned off in the settings."""
+    if not settings.overlay:
+        return None
+    try:
+        from .overlay import Overlay
+        ov = Overlay(position=settings.overlay_position, scale=settings.overlay_scale)
+        ov.start()
+        return ov
+    except Exception as e:  # noqa: BLE001 - the overlay is optional
+        log(f"Overlay unavailable: {e!r}")
+        return None
+
+
 def camera_session(settings: Settings, worker: VlcWorker, ctl: Controller,
-                   auto: bool, setup_note: str = "") -> bool:
+                   auto: bool, setup_note: str = "", overlay=None) -> bool:
     """Run the camera until told to stop. In watch mode it also stops when VLC
     has had no video open for a few seconds, or when gestures are paused.
     Returns False if the camera could not be opened."""
@@ -229,12 +291,17 @@ def camera_session(settings: Settings, worker: VlcWorker, ctl: Controller,
                 det = recognizer.process(rgb, int((now - t0) * 1000))
                 det_label, lm = det.label, det.landmarks
                 action = engine.update(now, det.label, det.x, det.y)
-                held = "volume slider (move up/down)" if engine.slider_armed else engine.armed_label
+                held = _held_text(engine)
+                update_overlay(overlay, engine, action)
                 if action:
                     worker.submit(action)
                     label = ACTION_LABELS.get(action, action)
                     last_action = (label, now)
                     log(label)
+                elif engine.just_cancelled:
+                    log(f"Cancelled: {ACTION_LABELS.get(engine.just_cancelled, engine.just_cancelled)}")
+            elif overlay is not None:
+                overlay.hide()
 
             if ctl.show_preview:
                 _draw(frame, det_label, held, last_action, worker, ctl.paused, lm, setup_note)
@@ -263,6 +330,8 @@ def camera_session(settings: Settings, worker: VlcWorker, ctl: Controller,
     finally:
         cap.release()
         recognizer.close()
+        if overlay is not None:
+            overlay.hide()
         if window_open:
             cv2.destroyWindow(WINDOW)
             cv2.waitKey(1)
@@ -289,9 +358,11 @@ def run(settings: Settings) -> int:
     if setup_note:
         log(setup_note)
     worker = _start_worker(settings)
+    overlay = make_overlay(settings)
     log("Gesture Remote running. Press q in the preview window to quit.")
     try:
-        if not camera_session(settings, worker, ctl, auto=False, setup_note=setup_note):
+        if not camera_session(settings, worker, ctl, auto=False, setup_note=setup_note,
+                              overlay=overlay):
             show_error(f"Could not open the camera (number {settings.camera_index}).\n"
                        "Check that no other app is using it and that camera access is allowed "
                        "in Windows Settings > Privacy > Camera.")
@@ -300,6 +371,8 @@ def run(settings: Settings) -> int:
         pass
     finally:
         lock.release()
+        if overlay is not None:
+            overlay.close()
         cv2.destroyAllWindows()
     return 0
 
@@ -345,6 +418,7 @@ def run_auto(settings: Settings, show_preview: bool = False) -> int:
     if setup_note:
         log(setup_note)
     worker = _start_worker(settings)
+    overlay = make_overlay(settings)
 
     def status_text(_item=None) -> str:
         if setup_note and not worker.reachable:
@@ -414,7 +488,8 @@ def run_auto(settings: Settings, show_preview: bool = False) -> int:
             except Exception:
                 pass
             try:
-                opened = camera_session(settings, worker, ctl, auto=True, setup_note=setup_note)
+                opened = camera_session(settings, worker, ctl, auto=True, setup_note=setup_note,
+                                        overlay=overlay)
             except Exception as e:  # keep watching even if one session crashes
                 log(f"ERROR in camera session: {e!r}")
                 opened = True
@@ -438,4 +513,6 @@ def run_auto(settings: Settings, show_preview: bool = False) -> int:
     finally:
         ctl.quit.set()
         lock.release()
+        if overlay is not None:
+            overlay.close()
     return 0
