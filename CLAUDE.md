@@ -25,3 +25,10 @@ Webcam hand gestures → VLC commands. Python, Windows-first.
 - Keep `engine.py` free of camera, ML and network code.
 - Run tests: `python -m pytest`.
 - Build: `packaging\build.ps1`, which produces `dist\GestureRemote-windows.zip` for a GitHub Release; it is not committed.
+
+## Versioning (MAJOR.MINOR.PATCH)
+Set the same number in `pyproject.toml` (`version`) and `src/gesture_remote/__init__.py` (`__version__`), commit, then build. Tag the release `v<number>`.
+- **PATCH** (1.1.0 → 1.1.1): bug fix only, no behaviour change.
+- **MINOR** (1.1.0 → 1.2.0): new gesture, action, setting or feature; old configs still work.
+- **MAJOR** (1.1.0 → 2.0.0): breaking change, e.g. default gestures remapped or old configs need resetting.
+- Check with `python -m gesture_remote --version`.
